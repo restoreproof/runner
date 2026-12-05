@@ -1,0 +1,76 @@
+name: RestoreProof
+description: Restore your latest backup into a throwaway database, verify it, and report the evidence to RestoreProof.
+author: RestoreProof
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  config:
+    description: Path to the drill configuration file.
+    default: restoreproof.yml
+  drill:
+    description: Run only the drill with this name (default is all drills in the config).
+    required: false
+    default: ""
+  api-key:
+    description: RestoreProof API key. If empty, RESTOREPROOF_API_KEY from the environment is used; if that is unset too, the drill runs without reporting.
+    required: false
+    default: ""
+  api-url:
+    description: Override the RestoreProof API URL.
+    required: false
+    default: ""
+  version:
+    description: CLI release to use, e.g. v0.1.0 (default is the latest release).
+    default: latest
+
+runs:
+  using: composite
+  steps:
+    - name: Install RestoreProof CLI
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS_NAME" != "Linux" ]; then
+          echo "::error::the RestoreProof action supports Linux runners only"; exit 1
+        fi
+        case "$RUNNER_ARCH_NAME" in
+          X64)   arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "::error::unsupported runner architecture: $RUNNER_ARCH_NAME"; exit 1 ;;
+        esac
+        repo=restoreproof/runner
+        if [ "$INPUT_VERSION" = "latest" ] || [ -z "$INPUT_VERSION" ]; then
+          base="https://github.com/$repo/releases/latest/download"
+        else
+          tag="v${INPUT_VERSION#v}"
+          base="https://github.com/$repo/releases/download/$tag"
+        fi
+        asset="restoreproof_linux_${arch}.tar.gz"
+        dir="$RUNNER_TEMP/restoreproof-bin"
+        mkdir -p "$dir"
+        curl -fsSL --retry 3 -o "$dir/$asset" "$base/$asset"
+        curl -fsSL --retry 3 -o "$dir/checksums.txt" "$base/checksums.txt"
+        (cd "$dir" && grep " $asset\$" checksums.txt | sha256sum -c -)
+        tar -xzf "$dir/$asset" -C "$dir" restoreproof
+        echo "$dir" >> "$GITHUB_PATH"
+
+    - name: Run restore drill
+      shell: bash
+      env:
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_DRILL: ${{ inputs.drill }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_API_URL: ${{ inputs.api-url }}
+      run: |
+        set -euo pipefail
+        [ -z "$INPUT_API_KEY" ] || export RESTOREPROOF_API_KEY="$INPUT_API_KEY"
+        [ -z "$INPUT_API_URL" ] || export RESTOREPROOF_API_URL="$INPUT_API_URL"
+        args=(drill --config "$INPUT_CONFIG")
+        [ -z "$INPUT_DRILL" ] || args+=(--drill "$INPUT_DRILL")
+        restoreproof "${args[@]}"

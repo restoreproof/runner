@@ -1,0 +1,7 @@
+apiVersion: v2
+name: restoreproof
+description: Scheduled backup restore drills reported to RestoreProof
+type: application
+version: 0.1.0
+appVersion: "latest"
+kubeVersion: ">=1.29.0-0"

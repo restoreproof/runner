@@ -1,0 +1,123 @@
+{{- $name := include "restoreproof.name" . -}}
+{{- $mysql := eq .Values.engine "mysql" -}}
+{{- if not (or (eq .Values.engine "postgres") $mysql) -}}
+{{- fail "engine must be postgres or mysql" -}}
+{{- end -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "restoreproof.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.schedule | quote }}
+  concurrencyPolicy: {{ .Values.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "restoreproof.labels" . | nindent 12 }}
+          annotations:
+            checksum/config: {{ .Values.config | sha256sum }}
+        spec:
+          serviceAccountName: {{ $name }}
+          restartPolicy: Never
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          initContainers:
+            - name: database
+              restartPolicy: Always # native sidecar
+              {{- if $mysql }}
+              image: mysql:{{ .Values.engineVersion }}
+              env:
+                - name: MYSQL_DATABASE
+                  value: restoreproof
+                - name: MYSQL_ROOT_PASSWORD
+                  valueFrom:
+                    secretKeyRef: {name: {{ $name }}-target, key: password}
+              ports:
+                - containerPort: 3306
+              startupProbe:
+                exec:
+                  command: ["sh", "-c", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent"]
+                periodSeconds: 3
+                failureThreshold: 40
+              volumeMounts:
+                - {name: data, mountPath: /var/lib/mysql}
+              {{- else }}
+              image: postgres:{{ .Values.engineVersion }}
+              args: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+              env:
+                - name: POSTGRES_DB
+                  value: restoreproof
+                - name: POSTGRES_PASSWORD
+                  valueFrom:
+                    secretKeyRef: {name: {{ $name }}-target, key: password}
+              ports:
+                - containerPort: 5432
+              startupProbe:
+                exec:
+                  command: ["pg_isready", "-U", "postgres", "-d", "restoreproof", "-h", "127.0.0.1"]
+                periodSeconds: 2
+                failureThreshold: 45
+              volumeMounts:
+                # Parent dir works for both PGDATA layouts: <=17 (/var/lib/postgresql/data)
+                # and 18+ (/var/lib/postgresql/<major>/docker).
+                - {name: data, mountPath: /var/lib/postgresql}
+              {{- end }}
+              resources:
+                {{- toYaml .Values.resources.database | nindent 16 }}
+          containers:
+            - name: restoreproof
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args: ["drill", "--config", "/etc/restoreproof/restoreproof.yml"]
+              env:
+                - name: TARGET_PASSWORD
+                  valueFrom:
+                    secretKeyRef: {name: {{ $name }}-target, key: password}
+                - name: RESTOREPROOF_TARGET_DSN
+                  {{- if $mysql }}
+                  value: root:$(TARGET_PASSWORD)@tcp(127.0.0.1:3306)/restoreproof
+                  {{- else }}
+                  value: postgres://postgres:$(TARGET_PASSWORD)@127.0.0.1:5432/restoreproof?sslmode=disable
+                  {{- end }}
+                - name: RESTOREPROOF_API_KEY
+                  valueFrom:
+                    secretKeyRef: {name: {{ .Values.apiKeySecret.name }}, key: {{ .Values.apiKeySecret.key }}}
+                {{- with .Values.apiUrl }}
+                - name: RESTOREPROOF_API_URL
+                  value: {{ . | quote }}
+                {{- end }}
+              {{- with .Values.credentialsSecret }}
+              envFrom:
+                - secretRef: {name: {{ . }}}
+              {{- end }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                capabilities: {drop: [ALL]}
+              resources:
+                {{- toYaml .Values.resources.runner | nindent 16 }}
+              volumeMounts:
+                - {name: config, mountPath: /etc/restoreproof, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: config
+              configMap: {name: {{ $name }}-config}
+            - name: tmp
+              emptyDir: {sizeLimit: {{ .Values.tmpSizeLimit }}}
+            - name: data
+              emptyDir: {sizeLimit: {{ .Values.dataSizeLimit }}}

@@ -1,0 +1,150 @@
+# RestoreProof drill as a Kubernetes CronJob.
+#
+# The pod runs the restoreproof runner next to a throwaway postgres sidecar
+# (a native sidecar: an init container with restartPolicy: Always, which needs
+# Kubernetes >= 1.29). The runner restores into it via RESTOREPROOF_TARGET_DSN,
+# so no docker socket is needed. Kubernetes stops the sidecar when the runner
+# exits, so the Job completes normally.
+#
+# Before applying, edit the ConfigMap and Secrets below, then:
+#   kubectl apply -f cronjob.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: restoreproof-config
+data:
+  restoreproof.yml: |
+    version: 1
+    drills:
+      - name: prod-postgres
+        engine: postgres
+        engine_version: "16"
+        source:
+          s3:
+            bucket: my-backups
+            prefix: pg/prod/
+            region: eu-central-1
+        format: custom
+        checks:
+          min_tables: 10
+          tables:
+            - name: public.users
+              min_rows: 1000
+          max_restore_seconds: 900
+          max_backup_age_hours: 26
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: restoreproof-api
+type: Opaque
+stringData:
+  api-key: rp_live_REPLACE_ME
+---
+# Password for the throwaway sidecar database (only reachable inside the pod
+# network, but keep it non-default). Replace with your own random value.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: restoreproof-target
+type: Opaque
+stringData:
+  password: REPLACE_WITH_RANDOM_VALUE
+---
+# S3 credentials. Prefer IAM Roles for Service Accounts (IRSA) or workload
+# identity on the ServiceAccount below and delete this Secret and the env
+# references to it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: restoreproof-aws
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: REPLACE_ME
+  AWS_SECRET_ACCESS_KEY: REPLACE_ME
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: restoreproof
+  # annotations:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/restoreproof-read-backups
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: restoreproof
+spec:
+  schedule: "0 4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 7200
+      template:
+        spec:
+          serviceAccountName: restoreproof
+          restartPolicy: Never
+          initContainers:
+            - name: postgres
+              image: postgres:16
+              restartPolicy: Always # native sidecar
+              env:
+                - name: POSTGRES_DB
+                  value: restoreproof
+                - name: POSTGRES_PASSWORD
+                  valueFrom:
+                    secretKeyRef: {name: restoreproof-target, key: password}
+              args: ["-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+              ports:
+                - containerPort: 5432
+              startupProbe:
+                exec:
+                  command: ["pg_isready", "-U", "postgres", "-d", "restoreproof", "-h", "127.0.0.1"]
+                periodSeconds: 2
+                failureThreshold: 45
+              resources:
+                requests: {cpu: 500m, memory: 1Gi}
+                limits: {memory: 4Gi}
+              volumeMounts:
+                # Parent dir works for both PGDATA layouts: <=17 (/var/lib/postgresql/data)
+                # and 18+ (/var/lib/postgresql/<major>/docker).
+                - {name: pgdata, mountPath: /var/lib/postgresql}
+          containers:
+            - name: restoreproof
+              image: ghcr.io/restoreproof/runner:latest # pin a version in production
+              args: ["drill", "--config", "/etc/restoreproof/restoreproof.yml"]
+              env:
+                - name: TARGET_PASSWORD
+                  valueFrom:
+                    secretKeyRef: {name: restoreproof-target, key: password}
+                # $(TARGET_PASSWORD) is expanded by Kubernetes; it must be defined above.
+                - name: RESTOREPROOF_TARGET_DSN
+                  value: postgres://postgres:$(TARGET_PASSWORD)@127.0.0.1:5432/restoreproof?sslmode=disable
+                - name: RESTOREPROOF_API_KEY
+                  valueFrom:
+                    secretKeyRef: {name: restoreproof-api, key: api-key}
+              envFrom:
+                - secretRef: {name: restoreproof-aws}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {memory: 512Mi}
+              volumeMounts:
+                - {name: config, mountPath: /etc/restoreproof, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: config
+              configMap: {name: restoreproof-config}
+            # The backup is spooled to /tmp: size this to your largest backup.
+            - name: tmp
+              emptyDir: {sizeLimit: 20Gi}
+            - name: pgdata
+              emptyDir: {sizeLimit: 50Gi}

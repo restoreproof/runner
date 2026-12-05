@@ -1,0 +1,63 @@
+# Cron schedule for the drill.
+schedule: "0 4 * * *"
+
+image:
+  repository: ghcr.io/restoreproof/runner
+  tag: latest # pin a release in production
+  pullPolicy: IfNotPresent
+
+# Throwaway database started as a native sidecar (Kubernetes >= 1.29).
+engine: postgres # postgres | mysql
+engineVersion: "16"
+
+# Contents of restoreproof.yml. engine/engine_version in a drill should match
+# the values above.
+config: |
+  version: 1
+  drills:
+    - name: prod-postgres
+      engine: postgres
+      engine_version: "16"
+      source:
+        s3:
+          bucket: my-backups
+          prefix: pg/prod/
+          region: eu-central-1
+      format: custom
+      checks:
+        min_tables: 10
+        max_restore_seconds: 900
+        max_backup_age_hours: 26
+
+# Existing Secret holding the RestoreProof API key.
+apiKeySecret:
+  name: restoreproof-api
+  key: api-key
+
+# Optional: Secret with cloud credentials (e.g. AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY),
+# exposed to the runner as environment variables. Prefer workload identity instead.
+credentialsSecret: ""
+
+apiUrl: "" # override RESTOREPROOF_API_URL
+
+serviceAccount:
+  annotations: {} # e.g. eks.amazonaws.com/role-arn
+
+# Size limits for scratch space: tmp holds the downloaded backup, data the throwaway database.
+tmpSizeLimit: 20Gi
+dataSizeLimit: 50Gi
+
+resources:
+  runner:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 512Mi}
+  database:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {memory: 4Gi}
+
+concurrencyPolicy: Forbid
+activeDeadlineSeconds: 7200
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+nodeSelector: {}
+tolerations: []
