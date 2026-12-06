@@ -16,6 +16,76 @@ Exit codes: `0` all drills passed, `1` a drill failed or errored, `2` config or
 usage error (including a rejected API key). With several drills, `--output`
 writes a JSON array; with one, a single object.
 
+## Try it in a minute
+
+You need Docker and nothing else: no account, no API key, no cloud credentials.
+The demo restores a small sample dump into a throwaway Postgres container and
+runs five checks against it.
+
+```
+git clone https://github.com/restoreproof/runner && cd runner
+go build -o restoreproof ./cmd/restoreproof   # or download a release binary
+./restoreproof drill --config examples/local-demo/restoreproof.yml
+```
+
+```
+Drill local-demo (postgres 16): PASSED
+  STATUS  CHECK                       OBSERVED  EXPECTED  DETAIL
+  PASSED  restore completed                               psql exit 0, 0 errors
+  PASSED  min_tables                  2         >= 2
+  PASSED  public.customers rows       200       >= 200
+  PASSED  public.orders rows          1000      >= 1000
+  PASSED  every order has a customer  true      true
+  PASSED  RTO                         0s        <= 120s
+```
+
+Point `source` at your own backup next. To keep a history, get alerts on failed
+and missed drills, and download signed evidence packs for SOC 2 and ISO 27001,
+set `RESTOREPROOF_API_KEY` from [restoreproof.org](https://restoreproof.org).
+
+## Configuration
+
+```yaml
+version: 1
+drills:
+  - name: prod-postgres
+    engine: postgres            # postgres or mysql
+    engine_version: "16"        # docker image tag of the throwaway database
+    format: custom              # postgres: custom or plain; mysql: plain
+    source:
+      s3:                       # exactly one of s3, file or command
+        bucket: my-backups
+        prefix: pg/prod/        # the newest object under the prefix is restored
+        region: eu-central-1
+    checks:
+      min_tables: 10
+      tables:
+        - name: public.users
+          min_rows: 1000
+      queries:
+        - name: recent orders exist
+          sql: "select count(*) > 0 from orders where created_at > now() - interval '2 days'"
+      max_restore_seconds: 900   # RTO target
+      max_backup_age_hours: 26   # RPO target
+```
+
+Full reference: [restoreproof.org/docs/config](https://restoreproof.org/docs/config).
+
+| | Supported |
+|---|---|
+| Engines | PostgreSQL (`pg_dump` custom or plain format), MySQL (plain SQL dump) |
+| Compression | gzip is detected and unpacked automatically |
+| Sources | S3 and S3-compatible storage (Cloudflare R2, Backblaze B2, MinIO), a local file, or the output of a command |
+| Where it runs | GitHub Actions (Linux runners), GitLab CI or any CI with Docker, Kubernetes CronJob |
+
+## What leaves your infrastructure
+
+The backup and the restored database stay where the runner runs. When an API key
+is set, the runner sends check results, timings, the backup's location, checksum,
+size and age, table names with row counts, and the CI run and host the drill ran
+on. The exact field list is on the
+[security page](https://restoreproof.org/security).
+
 ## Environment
 
 | Variable | Purpose |
@@ -72,8 +142,8 @@ backup prefix. Docker is preinstalled on GitHub-hosted Ubuntu runners.
 
 ## Kubernetes
 
-See [`deploy/k8s/cronjob.yaml`](../deploy/k8s/cronjob.yaml) and the Helm chart in
-[`deploy/helm/restoreproof`](../deploy/helm/restoreproof). The image is
+See [`deploy/k8s/cronjob.yaml`](deploy/k8s/cronjob.yaml) and the Helm chart in
+[`deploy/helm/restoreproof`](deploy/helm/restoreproof). The image is
 `ghcr.io/restoreproof/runner`.
 
 ## Development

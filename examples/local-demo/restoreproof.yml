@@ -1,0 +1,25 @@
+# Local demo: restores examples/local-demo/shop.sql into a throwaway Postgres
+# container and runs the checks below. Run it from the repository root:
+#
+#   restoreproof drill --config examples/local-demo/restoreproof.yml
+#
+# No API key is needed. Without RESTOREPROOF_API_KEY the result is only printed.
+version: 1
+drills:
+  - name: local-demo
+    engine: postgres
+    engine_version: "16"
+    format: plain
+    source:
+      file: examples/local-demo/shop.sql
+    checks:
+      min_tables: 2
+      tables:
+        - name: public.customers
+          min_rows: 200
+        - name: public.orders
+          min_rows: 1000
+      queries:
+        - name: every order has a customer
+          sql: "select count(*) = 0 from orders o left join customers c on c.id = o.customer_id where c.id is null"
+      max_restore_seconds: 120
