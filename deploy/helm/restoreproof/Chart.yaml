@@ -1,7 +1,23 @@
 apiVersion: v2
 name: restoreproof
-description: Scheduled backup restore drills reported to RestoreProof
+description: Scheduled backup restore drills for PostgreSQL and MySQL, run as a CronJob and reported to RestoreProof
 type: application
 version: 0.1.0
 appVersion: "latest"
 kubeVersion: ">=1.29.0-0"
+home: https://restoreproof.org
+sources:
+  - https://github.com/restoreproof/runner
+keywords:
+  - backup
+  - restore
+  - restore-testing
+  - disaster-recovery
+  - postgresql
+  - mysql
+  - compliance
+  - soc2
+  - iso27001
+maintainers:
+  - name: RestoreProof
+    url: https://restoreproof.org
