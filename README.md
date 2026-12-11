@@ -112,7 +112,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write   # AWS OIDC
+  id-token: write   # GitHub identity token: AWS role, and the RestoreProof report (no secret)
   contents: read
 
 jobs:
@@ -129,8 +129,17 @@ jobs:
       - uses: restoreproof/runner@v1
         with:
           config: restoreproof.yml
-          api-key: ${{ secrets.RESTOREPROOF_API_KEY }}
 ```
+
+No API key is needed: with `id-token: write`, the action runs the drill with
+`--no-report --output`, then requests a GitHub OIDC token (audience: the
+`api-url` origin) immediately before uploading each report, so a drill longer
+than the token's lifetime still reports. RestoreProof verifies the token and
+records which repository, workflow, commit and run sent the report. Reports
+from an account nobody has claimed yet are kept until you sign in at
+restoreproof.org with GitHub and claim the account. Passing `api-key` (or
+setting `RESTOREPROOF_API_KEY`) keeps the previous behaviour. Reporting with
+the token needs `jq` on the runner (preinstalled on GitHub-hosted runners).
 
 The action downloads the release binary (`restoreproof_linux_<arch>.tar.gz`),
 verifies it against `checksums.txt`, and runs `restoreproof drill`. Inputs:

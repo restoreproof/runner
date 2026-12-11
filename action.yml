@@ -14,7 +14,10 @@ inputs:
     required: false
     default: ""
   api-key:
-    description: RestoreProof API key. If empty, RESTOREPROOF_API_KEY from the environment is used; if that is unset too, the drill runs without reporting.
+    description: >-
+      RestoreProof API key. Not needed on GitHub Actions: with `permissions: id-token: write` the report is sent with
+      GitHub's signed identity token instead, fetched right before each report. If empty, RESTOREPROOF_API_KEY from the
+      environment is used; if that is unset too and the job cannot request an identity token, the drill runs without reporting.
     required: false
     default: ""
   api-url:
@@ -73,4 +76,80 @@ runs:
         [ -z "$INPUT_API_URL" ] || export RESTOREPROOF_API_URL="$INPUT_API_URL"
         args=(drill --config "$INPUT_CONFIG")
         [ -z "$INPUT_DRILL" ] || args+=(--drill "$INPUT_DRILL")
-        restoreproof "${args[@]}"
+
+        # An API key keeps the CLI's own reporting. Without one, a job with `permissions: id-token: write`
+        # reports with GitHub's OIDC token: the drill writes its report to a file, and a token is requested
+        # immediately before each upload, so a drill that runs longer than the token's lifetime still reports.
+        if [ -n "${RESTOREPROOF_API_KEY:-}" ]; then
+          exec restoreproof "${args[@]}"
+        fi
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::notice::No API key and no GitHub identity token: the drill runs without reporting. Add 'permissions: id-token: write' to the job to report without a secret."
+          exec restoreproof "${args[@]}" --no-report
+        fi
+        if ! command -v jq >/dev/null 2>&1; then
+          echo "::error::Reporting with the GitHub identity token needs jq on the runner (preinstalled on GitHub-hosted runners). Install jq, or pass api-key."
+          exit 2
+        fi
+
+        api="${RESTOREPROOF_API_URL:-https://restoreproof.org}"
+        api="${api%/}"
+        audience="$(printf '%s' "$api" | sed -E 's#^(https?://[^/]+).*#\1#')"
+        audience_q="$(jq -rn --arg a "$audience" '$a|@uri')"
+        work="$RUNNER_TEMP/restoreproof-report"
+        rm -rf "$work"; mkdir -p "$work"
+
+        set +e
+        restoreproof "${args[@]}" --no-report --output "$work/reports.json"
+        code=$?
+        set -e
+        if [ ! -s "$work/reports.json" ]; then
+          exit "$code"
+        fi
+
+        fetch_token() {
+          local resp
+          resp="$(curl -fsS --retry 3 --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_q}")" || return 1
+          token="$(printf '%s' "$resp" | jq -r '.value // empty')"
+          [ -n "$token" ] || return 1
+          echo "::add-mask::$token"
+        }
+
+        n=0
+        jq -c 'if type == "array" then .[] else . end' "$work/reports.json" > "$work/lines"
+        while IFS= read -r line; do
+          n=$((n + 1))
+          printf '%s' "$line" > "$work/body.$n.json"
+          drill="$(printf '%s' "$line" | jq -r '.drill')"
+          status=000
+          for attempt in 1 2 3; do
+            [ "$attempt" = 1 ] || sleep $((1 << (attempt - 2)))
+            token=""
+            if ! fetch_token; then
+              echo "::warning::could not obtain a GitHub identity token for drill $drill (attempt $attempt)"
+              status=000
+              continue
+            fi
+            status="$(curl -sS --max-time 30 -o "$work/resp.$n.json" -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+              --data-binary @"$work/body.$n.json" "$api/v1/runs" || true)"
+            [ -n "$status" ] || status=000
+            case "$status" in 5??|000) continue ;; *) break ;; esac
+          done
+          msg="$(jq -r '.message // .error // empty' "$work/resp.$n.json" 2>/dev/null || true)"
+          docs="$(jq -r '.docs // empty' "$work/resp.$n.json" 2>/dev/null || true)"
+          case "$status" in
+            201|200)
+              echo "  reported (attested by GitHub): $(jq -r '.url // .id' "$work/resp.$n.json")"
+              [ -z "$msg" ] || echo "::notice::$msg"
+              ;;
+            401)
+              echo "::error::RestoreProof rejected the GitHub identity token for drill $drill: $msg ${docs}"
+              [ "$code" != 0 ] || code=2
+              ;;
+            *)
+              echo "::warning::could not report drill $drill ($status): ${msg:-no response} ${docs}"
+              ;;
+          esac
+        done < "$work/lines"
+        exit "$code"
